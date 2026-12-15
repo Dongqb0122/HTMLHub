@@ -1,0 +1,207 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号 (如 1.0.0，留空则使用默认版本号)'
+        required: false
+        default: '1.0.0'
+      sign_mode:
+        description: '签名模式 (unsigned 适用于 TrollStore / AltStore / SideStore / Sideloadly)'
+        required: true
+        type: choice
+        default: unsigned
+        options:
+          - unsigned
+          - signed
+      create_release:
+        description: '构建完成后自动发布到 GitHub Releases'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Compile HTMLHub IPA (iOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode environment
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+          else
+            VER="1.0.0"
+          fi
+          SIGN_MODE="${{ github.event.inputs.sign_mode || 'unsigned' }}"
+          BUILD_NUM="${GITHUB_RUN_NUMBER:-1}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "sign_mode=${SIGN_MODE}" >> "$GITHUB_OUTPUT"
+          echo "Building HTMLHub v${VER} (build ${BUILD_NUM}, mode=${SIGN_MODE})"
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          xcodegen generate
+          ls -la HTMLHub.xcodeproj
+
+      - name: Build Unsigned iOS IPA
+        if: steps.meta.outputs.sign_mode == 'unsigned'
+        run: |
+          set -euo pipefail
+          BUILD_DIR="$(pwd)/build"
+          rm -rf "${BUILD_DIR}"
+          mkdir -p "${BUILD_DIR}/Release-iphoneos" "${BUILD_DIR}/Payload"
+
+          xcodebuild build \
+            -project HTMLHub.xcodeproj \
+            -scheme HTMLHub \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="${BUILD_DIR}/Release-iphoneos"
+
+          APP_PATH="${BUILD_DIR}/Release-iphoneos/HTMLHub.app"
+          if [[ ! -d "${APP_PATH}" ]]; then
+            echo "ERROR: HTMLHub.app not found at ${APP_PATH}"
+            exit 1
+          fi
+
+          file "${APP_PATH}/HTMLHub"
+          cp -R "${APP_PATH}" "${BUILD_DIR}/Payload/"
+
+          IPA_NAME="HTMLHub-${{ steps.meta.outputs.version }}-unsigned.ipa"
+          (cd "${BUILD_DIR}" && zip -qry "${IPA_NAME}" Payload)
+          (cd "${BUILD_DIR}" && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          ls -lh "${BUILD_DIR}/${IPA_NAME}"
+          cat "${BUILD_DIR}/${IPA_NAME}.sha256"
+
+      - name: Build Signed iOS IPA (Optional Certificate Secrets)
+        if: steps.meta.outputs.sign_mode == 'signed'
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          EXPORT_OPTIONS_PLIST_BASE64: ${{ secrets.EXPORT_OPTIONS_PLIST_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BUILD_CERTIFICATE_BASE64}" || -z "${BUILD_PROVISION_PROFILE_BASE64}" || -z "${EXPORT_OPTIONS_PLIST_BASE64}" ]]; then
+            echo "ERROR: Signed build requires GitHub Secrets: BUILD_CERTIFICATE_BASE64, P12_PASSWORD, BUILD_PROVISION_PROFILE_BASE64, EXPORT_OPTIONS_PLIST_BASE64"
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+          KC_PASS="${KEYCHAIN_PASSWORD:-temp-build-keychain-pass}"
+          CERT_PATH="${RUNNER_TEMP}/build_certificate.p12"
+          PP_PATH="${RUNNER_TEMP}/build_pp.mobileprovision"
+          EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
+
+          echo -n "${BUILD_CERTIFICATE_BASE64}" | base64 --decode -o "${CERT_PATH}"
+          echo -n "${BUILD_PROVISION_PROFILE_BASE64}" | base64 --decode -o "${PP_PATH}"
+          echo -n "${EXPORT_OPTIONS_PLIST_BASE64}" | base64 --decode -o "${EXPORT_PLIST}"
+
+          security create-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${P12_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychain -d user -s "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple: -k "${KC_PASS}" "${KEYCHAIN_PATH}"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "${PP_PATH}" ~/Library/MobileDevice/Provisioning\ Profiles/
+
+          BUILD_DIR="$(pwd)/build"
+          rm -rf "${BUILD_DIR}"
+          mkdir -p "${BUILD_DIR}"
+
+          xcodebuild archive \
+            -project HTMLHub.xcodeproj \
+            -scheme HTMLHub \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${BUILD_DIR}/HTMLHub.xcarchive" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=YES
+
+          xcodebuild -exportArchive \
+            -archivePath "${BUILD_DIR}/HTMLHub.xcarchive" \
+            -exportOptionsPlist "${EXPORT_PLIST}" \
+            -exportPath "${BUILD_DIR}/export"
+
+          IPA_SRC=$(find "${BUILD_DIR}/export" -name "*.ipa" | head -n 1)
+          IPA_NAME="HTMLHub-${{ steps.meta.outputs.version }}-signed.ipa"
+          cp "${IPA_SRC}" "${BUILD_DIR}/${IPA_NAME}"
+          (cd "${BUILD_DIR}" && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          ls -lh "${BUILD_DIR}/${IPA_NAME}"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HTMLHub-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sign_mode }}-ipa
+          path: |
+            build/*.ipa
+            build/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}-{1}', steps.meta.outputs.version, steps.meta.outputs.build_number) }}
+          name: HTMLHub v${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          files: |
+            build/*.ipa
+            build/*.sha256
+
+  verify-companion-tools:
+    name: Verify Python LAN CLI & MCP Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Syntax check & self-test tools
+        run: |
+          python3 -m py_compile tools/htmlhub_cli.py tools/htmlhub_mcp.py
+          python3 tools/htmlhub_cli.py --help
+          python3 tools/htmlhub_mcp.py --self-test
