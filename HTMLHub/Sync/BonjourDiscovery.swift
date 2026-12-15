@@ -41,8 +41,8 @@ final class BonjourDiscovery: ObservableObject {
             }
         }
 
+        let localDeviceId = ownDeviceId
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self else { return }
             let now = Date()
             var parsed: [LANPeer] = []
 
@@ -59,7 +59,7 @@ final class BonjourDiscovery: ObservableObject {
                     let txtName = txt["name"] ?? name
                     let count = Int(txt["count"] ?? "0") ?? 0
 
-                    if !peerId.isEmpty && peerId == self.ownDeviceId {
+                    if !peerId.isEmpty && peerId == localDeviceId {
                         continue
                     }
                     guard !ip.isEmpty else { continue }
@@ -78,8 +78,9 @@ final class BonjourDiscovery: ObservableObject {
                 }
             }
 
+            let sortedPeers = parsed.sorted { $0.name < $1.name }
             Task { @MainActor [weak self] in
-                self?.discoveredPeers = parsed.sorted { $0.name < $1.name }
+                self?.discoveredPeers = sortedPeers
             }
         }
 
